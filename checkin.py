@@ -476,6 +476,33 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 	return {**waf_cookies, **user_cookies}
 
 
+def _is_route_missing(status_code: int, text: str) -> bool:
+	"""判断响应是不是「这个路由根本不存在」，而不是业务层失败。
+
+	one-api / new-api 的 relay 兜底会把未注册的路径吐成
+	{"error":{"message":"Invalid URL (POST /api/user/sign_in)", ...}}，
+	gin 默认 404 则是纯文本 404 page not found。
+	"""
+	if status_code not in (404, 405):
+		return False
+	body = (text or '').lower()
+	return 'invalid url' in body or '404 page not found' in body
+
+
+# 站点改版会直接删掉旧的签到路由，而 PROVIDERS secret 里可能还写死着旧路径。
+# 这两个是 NewAPI 系历史上用过的签到路径，404 时按顺序兜底，最后一个可用。
+_KNOWN_CHECKIN_PATHS = ('/api/user/checkin', '/api/user/sign_in')
+
+
+def _checkin_path_candidates(provider_config) -> list[str]:
+	"""主路径优先，其后是配置的 fallback 与已知路径，去重后返回。"""
+	ordered: list[str] = [provider_config.sign_in_path]
+	for path in (provider_config.sign_in_fallback_path, *_KNOWN_CHECKIN_PATHS):
+		if path and path not in ordered:
+			ordered.append(path)
+	return ordered[:3]
+
+
 def _interpret_check_in_payload(status_code: int, text: str, account_name: str) -> CheckInOutcome:
 	"""把签到接口的响应（httpx 或浏览器取回的 body）解析成统一结果。"""
 	if status_code != 200:
@@ -514,8 +541,14 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict) 
 	checkin_headers = headers.copy()
 	checkin_headers.update({'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
 
-	sign_in_url = f'{provider_config.domain}{provider_config.sign_in_path}'
-	response = client.post(sign_in_url, headers=checkin_headers, timeout=30)
+	# 站点升级会直接删掉旧签到路由：relay 层兜底返回 404 "Invalid URL"，
+	# 这既不是 cookie 失效也不是业务失败，按候选路径继续试。
+	response = None
+	for path in _checkin_path_candidates(provider_config):
+		response = client.post(f'{provider_config.domain}{path}', headers=checkin_headers, timeout=30)
+		if not _is_route_missing(response.status_code, response.text):
+			break
+		print(f'[WARN] {account_name}: {path} 路由不存在（HTTP {response.status_code}），换下一个候选路径')
 
 	print(f'[RESPONSE] {account_name}: Response status code {response.status_code}')
 
@@ -747,6 +780,11 @@ def run_check_in_requests(
 			api_user = api_user_override or account.api_user
 			if api_user:
 				headers[provider_config.api_user_key] = api_user
+			# 新版 NewAPI 优先用 Bearer 认证，且从 token 自己解出用户 id，
+			# 不再需要 new-api-user 头。两者同时存在时以 token 为准。
+			if account.access_token:
+				headers['Authorization'] = f'Bearer {account.access_token}'
+				print(f'[AUTH] {account_name}: Using auth method -> access token')
 
 			user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
 			user_info_before = get_user_info(client, headers, user_info_url)
@@ -834,6 +872,8 @@ async def run_check_in_with_browser_requests(
 	extra_headers: dict = {}
 	if api_user:
 		extra_headers[provider_config.api_user_key] = api_user
+	if account.access_token:
+		extra_headers['Authorization'] = f'Bearer {account.access_token}'
 
 	browser = await launch_async(**launch_kwargs)
 	try:
@@ -861,9 +901,12 @@ async def run_check_in_with_browser_requests(
 			print(f'[NETWORK] {account_name}: Executing check-in (browser)')
 			sign_in_headers = dict(extra_headers)
 			sign_in_headers.update({'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
-			signed = await _browser_request(
-				page, provider_config.sign_in_path, method='POST', headers=sign_in_headers
-			)
+			signed = None
+			for path in _checkin_path_candidates(provider_config):
+				signed = await _browser_request(page, path, method='POST', headers=sign_in_headers)
+				if not _is_route_missing(signed['status'], signed['text']):
+					break
+				print(f'[WARN] {account_name}: {path} 路由不存在（HTTP {signed["status"]}），换下一个候选路径')
 			print(f'[RESPONSE] {account_name}: Response status code {signed["status"]}')
 			outcome = _interpret_check_in_payload(signed['status'], signed['text'], account_name)
 			after = await _browser_request(page, provider_config.user_info_path, headers=extra_headers)

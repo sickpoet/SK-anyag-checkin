@@ -143,6 +143,9 @@ jobs:
         MLGB7_COOKIE: ${{ secrets.MLGB7_COOKIE }}
         # anyrouter 主帐号没有站内密码，只能 session cookie 登录，同样拆出来。
         ANY_COOKIE: ${{ secrets.ANY_COOKIE }}
+        # 新版 NewAPI（2026-11-30 升级）不再认 session cookie，改用系统访问令牌。
+        # 令牌不轮换，比 cookie 稳，也不需要浏览器。
+        ANY_ACCESS_TOKEN: ${{ secrets.ANY_ACCESS_TOKEN }}
         PROVIDERS: ${{ secrets.PROVIDERS }}
         DINGDING_WEBHOOK: ${{ secrets.DINGDING_WEBHOOK }}
         EMAIL_USER: ${{ secrets.EMAIL_USER }}

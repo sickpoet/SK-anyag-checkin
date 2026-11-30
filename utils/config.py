@@ -18,6 +18,10 @@ class ProviderConfig:
 	domain: str
 	login_path: str = '/login'
 	sign_in_path: str | None = '/api/user/sign_in'
+	# 签到路径的备选。站点升级会直接删掉旧路由（anyrouter 2026-11-30 把
+	# /api/user/sign_in 换成了 /api/user/checkin，旧路径返回 relay 的
+	# "Invalid URL" 404），主路径 404 时再试这一个。
+	sign_in_fallback_path: str | None = None
 	user_info_path: str = '/api/user/self'
 	api_user_key: str = 'new-api-user'
 	bypass_method: Literal['waf_cookies'] | None = None
@@ -60,6 +64,9 @@ class ProviderConfig:
 			domain=data['domain'],
 			login_path=data.get('login_path', defaults.login_path if defaults else '/login'),
 			sign_in_path=data.get('sign_in_path', defaults.sign_in_path if defaults else '/api/user/sign_in'),
+			sign_in_fallback_path=data.get(
+				'sign_in_fallback_path', defaults.sign_in_fallback_path if defaults else None
+			),
 			user_info_path=data.get('user_info_path', defaults.user_info_path if defaults else '/api/user/self'),
 			api_user_key=data.get('api_user_key', defaults.api_user_key if defaults else 'new-api-user'),
 			bypass_method=data.get('bypass_method', defaults.bypass_method if defaults else None),
@@ -92,7 +99,10 @@ class AppConfig:
 				name='anyrouter',
 				domain='https://anyrouter.top',
 				login_path='/login',
-				sign_in_path='/api/user/sign_in',
+				# 2026-11-30 站点升级到新版 NewAPI：签到路由由 /api/user/sign_in
+				# 改为 /api/user/checkin，旧路径直接 404（relay 兜底返回 Invalid URL）。
+				sign_in_path='/api/user/checkin',
+				sign_in_fallback_path='/api/user/sign_in',
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
 				bypass_method='waf_cookies',
@@ -173,6 +183,10 @@ class AccountConfig:
 	name: str | None = None
 	email: str | None = None
 	password: str | None = None
+	# 系统访问令牌（sk- 开头）。新版 NewAPI 把 dashboard 会话换成了
+	# new_api_refresh cookie + 短时 access token，旧的 session cookie 直接
+	# 报 "invalid access token"。长期令牌不轮换，是 CI 里唯一稳的认证方式。
+	access_token: str | None = None
 
 	@classmethod
 	def from_dict(cls, data: dict, index: int) -> 'AccountConfig':
@@ -187,6 +201,7 @@ class AccountConfig:
 			name=name if name else None,
 			email=data.get('email'),
 			password=data.get('password'),
+			access_token=data.get('access_token'),
 		)
 
 	def has_login_credentials(self) -> bool:
@@ -211,6 +226,11 @@ MLGB7_COOKIE_NAME = 'chatgpt2api_session'
 # 拆成 ANY_COOKIE 之后换号只动这一个值。
 ANY_COOKIE_ENV = 'ANY_COOKIE'
 ANY_COOKIE_NAME = 'session'
+# 新版 NewAPI（anyrouter 2026-11-30 升级）不再认 session cookie：dashboard 会话
+# 改成了 new_api_refresh cookie + 短时 access token，旧 cookie 直接回
+# "invalid access token"。站点现已开放「系统访问令牌」，它不轮换、不需要浏览器，
+# 是 CI 里唯一能长期跑的认证方式。
+ANY_ACCESS_TOKEN_ENV = 'ANY_ACCESS_TOKEN'
 
 
 @dataclass(frozen=True)
@@ -293,13 +313,16 @@ def _validate_account(account_dict: dict, index: int) -> bool:
 	label = account_dict.get('name') or f'Account {index + 1}'
 	has_cookies = bool(account_dict.get('cookies'))
 	has_login = bool(account_dict.get('email') and account_dict.get('password'))
+	has_token = bool(account_dict.get('access_token'))
 
-	if not has_cookies and not has_login:
-		print(f'ERROR: Account "{label}" must have either cookies or email+password')
+	if not has_cookies and not has_login and not has_token:
+		print(f'ERROR: Account "{label}" must have cookies, access_token, or email+password')
 		return False
 
-	if 'api_user' not in account_dict and not has_login:
-		print(f'ERROR: Account "{label}" missing required field (api_user) - only email+password login can omit it')
+	if 'api_user' not in account_dict and not has_login and not has_token:
+		print(
+			f'ERROR: Account "{label}" missing required field (api_user) - only email+password or access_token login can omit it'
+		)
 		return False
 
 	return True
@@ -379,6 +402,43 @@ def apply_session_cookie_overrides(accounts: list[AccountConfig]) -> list[Accoun
 	return accounts
 
 
+ACCESS_TOKEN_OVERRIDES: tuple[tuple[str, str], ...] = (
+	(ANY_ACCESS_TOKEN_ENV, 'any主帐号'),
+)
+
+
+def apply_access_token_overrides(accounts: list[AccountConfig]) -> list[AccountConfig]:
+	"""用独立 secret 覆盖系统访问令牌（未设置时保持原值）。
+
+	换令牌只动一个小 secret，不必重贴 ANYROUTER_ACCOUNTS_EXTRA 里那段带
+	邮箱密码的大 JSON —— 那条路上已经出过覆盖事故。
+	"""
+	for env_name, account_name in ACCESS_TOKEN_OVERRIDES:
+		token = (os.getenv(env_name) or '').strip()
+		if not token:
+			continue
+		if token.lower().startswith('bearer '):
+			token = token[7:].strip()
+
+		# 只打长度和指纹，别把令牌写进 public 仓库的 Actions 日志。
+		print(
+			f'[DEBUG] {env_name}: token 长度 {len(token)} 指纹 {hashlib.sha256(token.encode()).hexdigest()[:12]}'
+		)
+
+		hit = 0
+		for account in accounts:
+			if account.name != account_name:
+				continue
+			account.access_token = token
+			hit += 1
+			print(f'[INFO] {account.name}: access token loaded from {env_name}')
+
+		if not hit:
+			print(f'WARNING: {env_name} is set but no matching account found, ignored')
+
+	return accounts
+
+
 def load_accounts_config() -> list[AccountConfig] | None:
 	"""从环境变量加载账号配置。
 
@@ -416,6 +476,8 @@ def load_accounts_config() -> list[AccountConfig] | None:
 
 		# 独立 secret 覆盖会话 cookie（未设置时保持 EXTRA 里的值）
 		apply_session_cookie_overrides(accounts)
+		# 独立 secret 覆盖系统访问令牌（新版 NewAPI 的认证方式）
+		apply_access_token_overrides(accounts)
 
 		return accounts
 	except Exception as e:
